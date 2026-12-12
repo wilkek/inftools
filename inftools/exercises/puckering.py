@@ -138,6 +138,49 @@ def generate_openff_topology(
                     writefile.write('#include "amber99.ff/tip3p.itp"\n\n')
                 writefile.write(line)
 
+def _packed_store(load_dir):
+    """Return a read-only packed store if ``load_dir`` holds one, else None."""
+    try:
+        from infretis.classes.packedstore import PackedStore
+    except ImportError:
+        return None
+    if PackedStore.is_packed(str(load_dir)):
+        return PackedStore(str(load_dir), readonly=True)
+    return None
+
+
+def _order_of_path(traj, store):
+    """Return the (time, order) columns of a path, or None if it is unusable.
+
+    ``traj`` is the path directory (``load/<pn>``). With a packed store the
+    directory does not exist and the path number is looked up in the store;
+    otherwise order.txt, traj.txt and the trajectory files must be present.
+    """
+    import numpy as np
+    if store is not None:
+        pn = int(traj.name)
+        if not store.has_path(pn):
+            print(f"* Path {pn} is not in the packed store (or released)")
+            return None
+        return store.order_array(pn)[:, :2]
+    order_file = traj / "order.txt"
+    # ensure we are reading an actual path directory
+    if not order_file.exists():
+        print(f"* Did not find {order_file.resolve()}")
+        return None
+    # check that traj.txt exists for traj reading
+    traj_txt = traj / "traj.txt"
+    if not traj_txt.exists():
+        print(f"* Did not find {traj_txt.resolve()}")
+        return None
+    # ensure that the files needed are actually present in accepted/
+    for traj_file in np.unique(np.loadtxt(traj_txt, usecols = [1],dtype=str)):
+        traj_file = traj / "accepted" / traj_file
+        if not traj_file.exists():
+            return None
+    return np.loadtxt(order_file, usecols=[0, 1])
+
+
 def initial_path_from_iretis(
     traj: Annotated[str, typer.Option("-traj", help="The path to the trajectory folder (e.g. run0/)")],
     toml: Annotated[str, typer.Option("-toml", help="The .toml input file for reading interfaces")],
@@ -205,9 +248,14 @@ def initial_path_from_iretis(
 
     interfaces = toml_dict["simulation"]["interfaces"]
     sh_m = toml_dict["simulation"]["shooting_moves"]
-    trajs = [pathlib.Path(i) for i in glob.glob(f"{traj}/*")]
-     # sort so most recent trajectory files are considered first
-    trajs = sorted(trajs, key=os.path.getctime)[::-1]
+    store = _packed_store(active_path_dir)
+    if store is not None:
+        # packed storage: no path directories; most recent paths first
+        trajs = [active_path_dir / str(pn) for pn in sorted(store.live_paths())[::-1]]
+    else:
+        trajs = [pathlib.Path(i) for i in glob.glob(f"{traj}/*")]
+        # sort so most recent trajectory files are considered first
+        trajs = sorted(trajs, key=os.path.getctime)[::-1]
 
     # try to read active paths
     if restart and restart_dict.get("current", False):
@@ -227,27 +275,9 @@ def initial_path_from_iretis(
         # first load order.txt to calculate maxop
         omax_active_paths = []
         for traj in active_paths:
-            order_file = traj / "order.txt"
-            # ensure we are reading an actual path directory
-            if not order_file.exists():
-                print(f"* Did not find {order_file.resolve()}")
+            x = _order_of_path(traj, store)
+            if x is None:
                 continue
-            # check that traj.txt exists for traj reading
-            traj_txt = traj / "traj.txt"
-            if not traj_txt.exists():
-                print(f"* Did not find {traj_txt.resolve()}")
-                continue
-            # ensure that the files needed are actually present in accepted/
-            missing_traj_file = False
-            for traj_file in np.unique(np.loadtxt(traj_txt, usecols = [1],dtype=str)):
-                traj_file = traj / "accepted" / traj_file
-                if not traj_file.exists():
-                    missing_traj_file = True
-                    #print(f"* Did not find {traj_file.resolve()}")
-                    break
-            if missing_traj_file:
-                continue
-            x = np.loadtxt(order_file, usecols=[0, 1])
             omax = np.max(x[:, 1])
             omax_active_paths.append(omax)
 
@@ -307,25 +337,9 @@ def initial_path_from_iretis(
             print("* All ensemles are filled.")
             break
         # ensure that the files needed are actually present
-        order_file = traj / "order.txt"
-        if not order_file.exists():
-            print(f"* Did not find {order_file.resolve()}")
+        x = _order_of_path(traj, store)
+        if x is None:
             continue
-        # check that traj.txt exists for traj reading
-        traj_txt = traj / "traj.txt"
-        if not traj_txt.exists():
-            print(f"* Did not find {traj_txt.resolve()}")
-            continue
-        missing_traj_file = False
-        for traj_file in np.unique(np.loadtxt(traj_txt, usecols = [1],dtype=str)):
-            traj_file = traj / "accepted" / traj_file
-            if not traj_file.exists():
-                missing_traj_file = True
-                # print(f"* Did not find {traj_file.resolve()}")
-                break
-        if missing_traj_file:
-            continue
-        x = np.loadtxt(order_file, usecols=[0, 1])
         # zero minus path (can include lambda_minus_one)
         if x[1,1] < interfaces[0]:
             if 0 not in out.keys():

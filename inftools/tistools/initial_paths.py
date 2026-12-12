@@ -207,27 +207,33 @@ def infinit(
         max_op = generate_zero_paths(str(init_conf), toml = toml)
         log.log(f"Done with zero paths! Max op: {max_op}\n")
         iset["cstep"] = 0
-        # for placing interfaces if we start with more than 1 worker
+        # interfaces of the first round: between lambda_A and the highest lambda of the [0+] path (every
+        # ensemble starts from that path), one ensemble per worker, on the lamres grid
         intf = config["simulation"]["interfaces"]
-        d_lambda = max_op - intf[0]
         nworkers = config["runner"]["workers"]
-        lamres0 = d_lambda/nworkers
-        # new interfaces to use for first infretis sim
-        intf = [intf[0]] + [intf[0] + lamres0*(i+1) for i in range(nworkers-1)] + [intf[1]]
+        iset["workers"] = nworkers
+        inner, n0 = first_round_interfaces(intf[0], max_op, nworkers, iset["lamres"])
+        intf = [intf[0]] + inner + [intf[-1]]
         sh_moves = ["sh", "sh"] + ["wf" for i in range(len(intf)-2)]
+        if n0 < nworkers:
+            log.log(f"The [0+] path reaches only {max_op - intf[0]:.4g} past lambda_A: room for {n0} "
+                    f"interface(s) on the lamres grid ({iset['lamres']}). The first round runs with {n0} "
+                    f"worker(s); the next rounds use all {nworkers}.")
 
-        # create symlink to load/1 path Nworker-1 times
+        # copy the load/1 path to the ensembles of the other workers of the first round
         load_dir = pl.Path(config["simulation"].get("load_dir", "load"))
         load0 = load_dir / "1"
-        for i in range(1,nworkers):
+        for i in range(1,n0):
             loadn = load_dir / str(i + 1)
-            #loadn.symlink_to(load0.relative_to(loadn.parent), target_is_directory=True)
             shutil.copytree(load0, loadn)
 
         c0 = read_toml(toml)
         c0["infinit"] = iset
         c0["simulation"]["interfaces"] = intf
         c0["simulation"]["shooting_moves"] = sh_moves
+        c0["runner"]["workers"] = n0
+        if isinstance(c0["runner"].get("wmdrun"), list):
+            c0["runner"]["wmdrun"] = c0["runner"]["wmdrun"][:n0]
         write_toml(c0, "infretis.toml")
 
     log.log('Running infretis initialization "infinit" ...')

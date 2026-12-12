@@ -15,17 +15,29 @@ def update_histogram(data, factor, histogram, Minx, Miny, dx, dy):
         x = data[0]
         y = data[1]
 
-        ix = ((x - Minx) / dx).astype(int)
-        iy = ((y - Miny) / dy).astype(int)
+        # floor, not int(): int() rounds -0.5 up to bin 0; points outside the
+        # histogram are dropped (a negative index would wrap to the last bin)
+        ix = np.floor((x - Minx) / dx).astype(int)
+        iy = np.floor((y - Miny) / dy).astype(int)
+        ok = (ix >= 0) & (ix < histogram.shape[0]) & (iy >= 0) & (iy < histogram.shape[1])
 
-        np.add.at(histogram, (ix, iy), factor)
+        np.add.at(histogram, (ix[ok], iy[ok]), factor)
 
     else:
         x = data if data.ndim == 1 else data[:,0] # make sure x is one dimensional
-        ix = ((x - Minx) / dx).astype(int)
-        np.add.at(histogram, ix, factor)
+        ix = np.floor((x - Minx) / dx).astype(int)
+        ok = (ix >= 0) & (ix < histogram.shape[0])
+        np.add.at(histogram, ix[ok], factor)
 
     return histogram
+
+
+def _packed(trajdir):
+    try:
+        from infretis.classes.packedstore import PackedStore
+    except ImportError:
+        return False
+    return PackedStore.is_packed(trajdir)
 
 
 def calculate_free_energy(trajlabels, WFtot, Trajdir, outfolder, histo_stuff):
@@ -61,6 +73,18 @@ def calculate_free_energy(trajlabels, WFtot, Trajdir, outfolder, histo_stuff):
                 else:
                     data = data[1:-1, xcol]
                 histogram = update_histogram(data, factor, histogram, Minx, Miny, dx, dy)
+    elif _packed(Trajdir):
+        # packed path storage: the order.txt blocks of all paths live in load/order.txt; opened read-only
+        # (a writable open would recover, i.e. truncate, the store of a run that is still writing)
+        from infretis.classes.packedstore import PackedStore
+        store = PackedStore(Trajdir, readonly=True)
+        for label, factor in zip(trajlabels, WFtot):
+            try:
+                traj = store.order_array(int(label))
+            except KeyError:
+                continue
+            data = traj[1:-1, [xcol, ycol]].T if ycol is not None else traj[1:-1, xcol]
+            histogram = update_histogram(data, factor, histogram, Minx, Miny, dx, dy)
     else:
         for label, factor in zip(trajlabels, WFtot):
             trajfile = Trajdir + "/" + str(label) + "/order.txt"

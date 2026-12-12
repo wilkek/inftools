@@ -151,6 +151,39 @@ def run_infretis_ext(steps):
 
     return True
 
+def _keep_interfaces(config, config1):
+    """Continue with the interfaces of the round that just ran (restart.toml).
+
+    ``config`` was read before the first round, which runs with one extra interface per worker
+    (zero paths, cstep -1): keeping *its* [lambda_A, lambda_B] would give n_workers > n_ens - 1
+    and infretis stops with "Too many workers defined!".
+    """
+    config["simulation"]["interfaces"] = list(config1["simulation"]["interfaces"])
+    intf = config["simulation"]["interfaces"]
+    config["simulation"]["shooting_moves"] = list(
+        config1["simulation"].get("shooting_moves") or ["sh", "sh"] + ["wf"] * (len(intf) - 2))
+
+
+def first_round_interfaces(lam_a, max_op, nworkers, lamres):
+    """Interior interfaces of the first infinit round and its number of workers.
+
+    The [0+] path is copied into every ensemble, so every interface lies below its highest lambda
+    (max_op). They are spread evenly over the lamres grid lambda_A + j * lamres; when the path does not
+    reach far enough for one interface per worker, the first round runs with fewer workers (one less
+    than the ensembles; update_toml gives the next rounds all of them back).
+    """
+    import math
+    # grid points strictly between lambda_A and max_op
+    room = max(0, math.ceil(round((max_op - lam_a) / lamres, 9)) - 1)
+    n0 = max(1, min(nworkers, room + 1))
+    inner = []
+    for k in range(1, n0):
+        j = max(1, min(room, round(k * (room + 1) / n0)))
+        inner.append(round(lam_a + j * lamres, 10))
+    inner = sorted(set(inner))
+    return inner, len(inner) + 1
+
+
 def update_toml_interfaces(config):
     """Update the interface positions from crossing probability.
 
@@ -188,6 +221,11 @@ def update_toml_interfaces(config):
         out = "last_infretis_path_weigths.txt",
         overw = True,
         )
+    # keep this round's P_cross next to its combo file: last_infretis_pcross.txt is overwritten
+    # after every round, and the one the production interfaces come from is wanted afterwards
+    import shutil
+    if pl.Path("last_infretis_pcross.txt").exists():
+        shutil.copyfile("last_infretis_pcross.txt", f"combo_{cstep+1}_pcross.txt")
     x = xp[:,0]
     p = xp[:,1]
 
@@ -200,7 +238,8 @@ def update_toml_interfaces(config):
         x = x[:last_point[0]]
         p = p[:last_point[0]]
 
-    n = config1["runner"]["workers"]
+    # all workers of the run ([infinit] workers): the first round may have run with fewer
+    n = config["infinit"].get("workers", config1["runner"]["workers"])
 
     # in some cases we might not have enough data to construct a Pcross
     # curve, resulting in p having elements that are 0
@@ -212,12 +251,21 @@ def update_toml_interfaces(config):
         print("*** Could not construct Pcross curve, all elements are 0.")
         print("*** Continuing with the same interfaces")
         config["infinit"]["prev_Pcross"] = 0.0
+        _keep_interfaces(config, config1)
         return
 
     p = p[:zero_idx[-1] + 1]
     x = x[:zero_idx[-1] + 1]
 
     Ptot = p[-1]
+    # no decay yet (every path that got anywhere got to the last point reached, P = 1 there): nothing to place
+    # interfaces from, and log(Ptot)/log(pL) would be 0/0
+    if not 0 < Ptot < 1:
+        print("*** Pcross does not decrease yet (the paths have not got past the first interface).")
+        print("*** Continuing with the same interfaces")
+        config["infinit"]["prev_Pcross"] = 0.0
+        _keep_interfaces(config, config1)
+        return
     num_ens = config["infinit"].get("num_ens", False)
     if num_ens:
         interfaces, pL_used = estimate_interface_positions(x, p, num_ens=num_ens)
@@ -231,6 +279,9 @@ def update_toml_interfaces(config):
     # avoid rounding errors in last ensembles causing maxop path to be non-valid
     if intf[-2] + lamres >= x[-1]:
         intf[-2] = x[-1] - lamres
+        # the shift can put it below interfaces placed before it (they are closer together than lamres
+        # near the top of the first rounds): drop those, the interfaces must increase from A to B
+        intf = intf[:1] + [v for v in intf[1:-2] if v < intf[-2]] + intf[-2:]
     # always round new interfaces *down* so we  don't accidentally round the
     # second-to-last interface above the highest maxop of the highest path
     intf_tmp = np.round(np.floor(np.round(np.array(intf[1:-1])/lamres,decimals=10))*lamres, decimals=10)
@@ -264,14 +315,32 @@ def update_toml_interfaces(config):
             print("* Removing an interface because it landed on intf B")
             intf_tmp.pop(idx)
 
-    config["simulation"]["interfaces"] =intf[:1] +  intf_tmp + intf[-1:]
-    config["simulation"]["shooting_moves"] = sh_moves = ["sh", "sh"] + ["wf" for i in range(len(intf)-2)]
+    # strictly increasing from lambda_A to lambda_B, whatever the rounding and shifting above did
+    intf_tmp = sorted({float(v) for v in intf_tmp if intf[0] < v < intf[-1]})
+    # infretis needs n_workers <= n_ens - 1: if dropping left too few, split the widest gaps below the
+    # highest interior interface (never above it: no path has got there yet)
+    while 1 < len(intf_tmp) + 1 < n:
+        pts = intf[:1] + intf_tmp
+        k = max(range(len(pts) - 1), key=lambda i: pts[i + 1] - pts[i])
+        mid = (pts[k] + pts[k + 1]) / 2
+        rounded = round(np.floor(round(mid / lamres, 10)) * lamres, 10)
+        intf_tmp.insert(k, rounded if pts[k] < rounded < pts[k + 1] else mid)
+    intf = intf[:1] + intf_tmp + intf[-1:]
+    config["simulation"]["interfaces"] = intf
+    config["simulation"]["shooting_moves"] = ["sh", "sh"] + ["wf" for i in range(len(intf)-2)]
 
 def update_toml(config):
     config0 = read_toml("infretis.toml")
     config0["simulation"]["interfaces"] = config["simulation"]["interfaces"]
     config0["simulation"]["shooting_moves"] = config["simulation"]["shooting_moves"]
     config0["infinit"] = config["infinit"]
+    # the first round may have run with fewer workers than the run has (a short [0+] path): all of them again
+    nworkers = config["infinit"].get("workers")
+    if nworkers and config0["runner"]["workers"] != nworkers:
+        config0["runner"]["workers"] = nworkers
+        wmd = config0["runner"].get("wmdrun")
+        if isinstance(wmd, list) and wmd and len(wmd) < nworkers:
+            config0["runner"]["wmdrun"] = wmd + [wmd[0]] * (nworkers - len(wmd))
     shutil.copyfile("infretis.toml", f"infretis_{config['infinit']['cstep']}.toml")
     write_toml(config0, "infretis.toml")
 
@@ -293,9 +362,22 @@ def update_actives_toml(out):
     # rename active paths for next round. They are not sorted wrt.
     # ensembles so well do this here
     active = [-1 for i in out.values()]
+    store = None
+    load_dir = config0["simulation"].get("load_dir", "load")
+    try:
+        from infretis.classes.packedstore import PackedStore, get_store
+        if PackedStore.is_packed(load_dir):
+            # the shared instance: infretis runs in this process too
+            store = get_store(load_dir)
+    except ImportError:
+        pass
     for i, path_old in out.items():
         new_path_nr = traj_num + i
         active[i] = new_path_nr
+        if store is not None:
+            # packed storage: an alias instead of a symlinked directory
+            store.alias(new_path_nr, int(path_old.name))
+            continue
         path_new = path_old.parent/f"{new_path_nr}"
         path_new.symlink_to(path_old.resolve(), target_is_directory=True)
     # traj_num should be 1 larger than largest path nr
@@ -374,7 +456,8 @@ def estimate_interface_positions(x, p, pL=0.3, num_ens=False):
     import numpy as np
     # estimate how many interfaces we need
     if not num_ens:
-        num_ens = int(np.log(p[-1])/np.log(pL))
+        # at least one ensemble: a crossing probability above pL would give 0 (and p**(1/0) below)
+        num_ens = max(1, int(np.log(p[-1])/np.log(pL)))
 
     # the actual pL_n_intf to use
     pL_num_ens = p[-1]**(1/num_ens)
