@@ -181,6 +181,11 @@ def _order_of_path(traj, store):
     return np.loadtxt(order_file, usecols=[0, 1])
 
 
+def _ends_ok(x, interfaces):
+    """A [i+] path starts in A and ends in A or B (x: order array, column 1 = lambda)."""
+    return x[0, 1] <= interfaces[0] and (x[-1, 1] <= interfaces[0] or x[-1, 1] >= interfaces[-1])
+
+
 def initial_path_from_iretis(
     traj: Annotated[str, typer.Option("-traj", help="The path to the trajectory folder (e.g. run0/)")],
     toml: Annotated[str, typer.Option("-toml", help="The .toml input file for reading interfaces")],
@@ -190,6 +195,7 @@ def initial_path_from_iretis(
     keep_all_active: Annotated[bool, typer.Option(help = "If active paths are no longer valid, add new interfaces")] = False,
     active_path_dir: Annotated[str, typer.Option(help = "Directory to the active paths ('-traj' if not given)")] = "",
     return_pathnr: Annotated[bool, typer.Option(help = "Only return the path numbers for each ensemble")] = False,
+    drop_unfilled: Annotated[bool, typer.Option(help = "Drop the top interfaces no valid path crosses")] = False,
     ):
     """Pick out initial paths from an earlier infretis simulation.
 
@@ -281,6 +287,12 @@ def initial_path_from_iretis(
             omax = np.max(x[:, 1])
             omax_active_paths.append(omax)
 
+        # a [i+] path must start in A and end in A or B of the new interfaces: after lambda_B moved, the
+        # paths that stopped at the old lambda_B end in neither (omax -inf: valid nowhere, not picked)
+        for j in range(1, len(omax_active_paths)):
+            x = _order_of_path(active_paths[j], store)
+            if x is not None and not _ends_ok(x, interfaces):
+                omax_active_paths[j] = -np.inf
         # sort wrt to increasing maxop, but exclude [0-]
         sorted_a_idx = np.argsort(omax_active_paths[1:])
         # sorted active (sa) paths, but [0-] stays in 0
@@ -347,6 +359,8 @@ def initial_path_from_iretis(
 
         # 0+ intf
         else:
+            if not _ends_ok(x, interfaces):
+                continue
             omax = np.max(x[:, 1])
             valid_in = False
             for i, interface in enumerate(interfaces[:-1]):
@@ -359,6 +373,24 @@ def initial_path_from_iretis(
                 else:
                     out[valid_in] = traj
                     valid_in = 0
+
+    # top ensembles without a valid path (e.g. right after lambda_B moved: the paths that crossed them
+    # stopped at the old lambda_B): drop their interfaces instead of starting from an invalid path
+    if drop_unfilled and out and len(out.keys()) < len(interfaces) and max(out.keys()) >= 1:
+        m = max(out.keys())
+        if m < len(interfaces) - 1:
+            dropped = interfaces[m:-1]
+            interfaces = interfaces[:m] + interfaces[-1:]
+            sh_m = sh_m[:m + 1]
+            toml_dict["simulation"]["interfaces"] = interfaces
+            toml_dict["simulation"]["shooting_moves"] = sh_m
+            nw = toml_dict["runner"]["workers"]
+            if nw > len(interfaces) - 1:
+                toml_dict["runner"]["workers"] = len(interfaces) - 1
+                print(f"* {len(interfaces) - 1} worker(s) this round (too few ensembles for {nw})")
+            with open(toml, "wb") as wfile:
+                tomli_w.dump(toml_dict, wfile)
+            print(f"* no path that ends in A or B crosses the interfaces {dropped}: dropped them ({toml})")
 
     # if we miss some lower ensembles, add to
     # them the paths from the higher ensembles

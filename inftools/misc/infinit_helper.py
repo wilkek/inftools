@@ -158,8 +158,11 @@ def _keep_interfaces(config, config1):
     (zero paths, cstep -1): keeping *its* [lambda_A, lambda_B] would give n_workers > n_ens - 1
     and infretis stops with "Too many workers defined!".
     """
+    lam_b = config["simulation"]["interfaces"][-1]   # lambda_B of the next round (it may have moved)
     config["simulation"]["interfaces"] = list(config1["simulation"]["interfaces"])
     intf = config["simulation"]["interfaces"]
+    if lam_b > intf[-2]:
+        intf[-1] = lam_b
     config["simulation"]["shooting_moves"] = list(
         config1["simulation"].get("shooting_moves") or ["sh", "sh"] + ["wf"] * (len(intf) - 2))
 
@@ -184,6 +187,158 @@ def first_round_interfaces(lam_a, max_op, nworkers, lamres):
     return inner, len(inner) + 1
 
 
+def auto_interface_cap(x, p, lam_a, lam_b, lamres=0.001, level=0.9):
+    """The interface cap from a crossing probability: lambda_90, the lowest lambda from which at least
+    ``level`` of the paths crossing it go on to lambda_B, P_cross(lambda_B) / P_cross(lambda) >= level.
+
+    Above it the paths are committed to B: wire-fencing sub-paths there mostly run into B and back
+    (B -> B), so they stop at the cap, and no interfaces are placed above it. None (no cap, i.e. lambda_B)
+    while no path has reached lambda_B yet or when lambda_90 lies within lamres of lambda_B.
+    """
+    import numpy as np
+    x, p = np.asarray(x, float), np.asarray(p, float)
+    keep = p > 0
+    x, p = x[keep], p[keep]
+    if not len(x) or x[-1] < lam_b - 1e-12:
+        return None
+    p_b = float(p[int(np.searchsorted(x, lam_b - 1e-12))])   # step function: see lambda_b_commitment
+    ok = p <= p_b / level * (1 + 1e-12)
+    if not ok.any():
+        return None
+    cap = round(float(np.floor(round(float(x[int(np.argmax(ok))]) / lamres, 10)) * lamres), 10)
+    if not lam_a < cap < lam_b - lamres:
+        return None
+    return cap
+
+
+COMMIT_LEVEL = 0.9   # P(lambda_B | lambda) that counts as committed
+FLAT_OK = 5.0        # flattening from which lambda_B counts as committed
+FLAT_MIN = 1.5       # below: P_cross falls at lambda_B as fast as on average (not committed)
+
+
+def lambda_b_commitment(x, p, lam_a, lam_b, level=COMMIT_LEVEL):
+    """Are the paths that reach lambda_B committed before they get there?
+
+    P(lambda_B | lambda) = P_cross(lambda_B) / P_cross(lambda) is the share of the paths crossing lambda that
+    go on to lambda_B. lambda_90 / lambda_50: the lowest lambda from which it is >= 90 % / 50 %. flattening:
+    lambda_B - lambda_90 compared with what a P_cross falling evenly from lambda_A to lambda_B gives.
+    verdict: "no data", "not reached", "no decay", "committed" (flattening >= FLAT_OK), "borderline"
+    (>= FLAT_MIN) or "not committed" (lambda_B lies on the barrier).
+    """
+    import numpy as np
+    x, p = np.asarray(x, float), np.asarray(p, float)
+    keep = p > 0
+    x, p = x[keep], p[keep]
+    span = abs(lam_b - lam_a) or 1.0
+    out = {"lambda_a": lam_a, "lambda_b": lam_b, "level": level}
+    if not len(x):
+        return {**out, "verdict": "no data"}
+    out["lambda_max"] = float(x[-1])
+    if x[-1] < lam_b - 1e-9:
+        return {**out, "verdict": "not reached"}
+    # P_cross is a step function with a point at every path maximum: P(lambda_B) is the value of the first
+    # point at or beyond lambda_B (no path has its maximum in between)
+    p_b = float(p[int(np.searchsorted(x, lam_b - 1e-12))])
+    out["p_b"] = p_b
+
+    def lam_at(f):
+        ok = p <= p_b / f * (1 + 1e-12)
+        return min(float(x[int(np.argmax(ok))]), lam_b) if ok.any() else lam_b
+
+    l90, l50 = lam_at(level), lam_at(0.5)
+    margin = (lam_b - l90) / span
+    p_a = float(np.interp(lam_a, x, p)) if x[0] <= lam_a else 1.0
+    even = np.log(1.0 / level) / max(np.log(max(p_a, p_b) / p_b), 1e-12)
+    flat = margin / even if even > 0 else float("inf")
+    out.update(lambda_90=l90, lambda_50=l50, margin=margin, flattening=flat)
+    if p_b >= p_a * level:
+        out["verdict"] = "no decay"
+    elif flat >= FLAT_OK:
+        out["verdict"] = "committed"
+    elif flat >= FLAT_MIN:
+        out["verdict"] = "borderline"
+    else:
+        out["verdict"] = "not committed"
+    return out
+
+
+def next_lambda_b(lam_b, guesses, lamres=0.001, lam_max=None):
+    """The next lambda_B when the paths reaching lambda_B are not committed (lambda_B on the barrier): the
+    next of ``guesses`` beyond it (ascending; from the designer: low quantiles of the MD of state B, lambdas
+    B's own MD visits), one step at a time. None without guesses, at the last one or at ``lam_max``."""
+    import math
+    above = [float(g) for g in sorted(guesses or []) if float(g) > lam_b + lamres / 2]
+    if not above:
+        return None
+    new = above[0] if lam_max is None else min(above[0], float(lam_max))
+    new = round(math.ceil(round(new / lamres, 10)) * lamres, 10)
+    return new if new > lam_b + lamres / 2 else None
+
+
+def count_reached(data_file, lam_b):
+    """Paths in an infretis_data / combo file whose maximum (third column) reaches lambda_B."""
+    n = 0
+    try:
+        with open(data_file) as fh:
+            for line in fh:
+                if line.startswith("#"):
+                    continue
+                cols = line.split()
+                if len(cols) > 2:
+                    try:
+                        n += float(cols[2]) >= lam_b - 1e-12
+                    except ValueError:
+                        pass
+    except OSError:
+        return None
+    return n
+
+
+def apply_edits(config, cstep):
+    """Changes asked for while infinit runs (the designer writes them): infinit_edits.toml in the run folder,
+    applied at the end of a round and kept as infinit_edits_<cstep>.applied.toml.
+
+    lambda_b = <float>                       # lambda_B from the next round on
+    interface_cap = <float> | "auto" | "none"
+    Returns the keys applied.
+    """
+    f = pl.Path("infinit_edits.toml")
+    if not f.exists():
+        return []
+    edits = read_toml(f) or {}
+    done = []
+    intf = config["simulation"]["interfaces"]
+    if edits.get("lambda_b") is not None:
+        lb = float(edits["lambda_b"])
+        if lb > intf[0]:
+            intf[-1] = lb
+            done.append("lambda_b")
+            print(f"* lambda_B set by hand: {lb}")
+        else:
+            print(f"* lambda_B = {lb} by hand ignored: not above lambda_A = {intf[0]}")
+    cap = edits.get("interface_cap")
+    if cap is not None:
+        tis = config["simulation"].setdefault("tis_set", {})
+        c = str(cap).strip().lower()
+        if c in ("auto", ""):
+            config["infinit"]["auto_cap"] = True
+        elif c in ("none", "off", "no"):
+            config["infinit"]["auto_cap"] = False
+            tis.pop("interface_cap", None)
+        else:
+            config["infinit"]["auto_cap"] = False
+            tis["interface_cap"] = float(cap)
+        done.append("interface_cap")
+        print(f"* interface cap set by hand: {cap}")
+    f.rename(f"infinit_edits_{cstep}.applied.toml")
+    global _CAP_EDITED
+    _CAP_EDITED = "interface_cap" in done
+    return done
+
+
+_CAP_EDITED = False   # apply_edits changed the cap in this round: update_toml writes it
+
+
 def update_toml_interfaces(config):
     """Update the interface positions from crossing probability.
 
@@ -202,7 +357,17 @@ def update_toml_interfaces(config):
     skip = []
     # use inft combine_data with previous combo.txt (if it exists)
     # and current infretis_data.txt file
-    if pl.Path(f"combo_{cstep}.toml").exists() and pl.Path(f"combo_{cstep}.txt").exists():
+    combo_ok = pl.Path(f"combo_{cstep}.toml").exists() and pl.Path(f"combo_{cstep}.txt").exists()
+    if combo_ok:
+        # the rounds before ran with another lambda_A / lambda_B (lambda_B moved): their paths stopped at
+        # the old lambda_B, so they do not combine with this round; start the combination anew
+        ci = (read_toml(f"combo_{cstep}.toml") or {}).get("simulation", {}).get("interfaces") or []
+        ri = config1["simulation"]["interfaces"]
+        if len(ci) >= 2 and (abs(ci[0] - ri[0]) > 1e-12 or abs(ci[-1] - ri[-1]) > 1e-12):
+            print(f"* lambda_A/lambda_B changed ({ci[0]}, {ci[-1]} -> {ri[0]}, {ri[-1]}): the earlier rounds are "
+                  "not combined with this one")
+            combo_ok = False
+    if combo_ok:
         tomls += [f"combo_{cstep}.toml"]
         datas += [f"combo_{cstep}.txt"]
         skip += [0]
@@ -229,6 +394,76 @@ def update_toml_interfaces(config):
     x = xp[:,0]
     p = xp[:,1]
 
+    inf = config["infinit"]
+    rounds = inf.get("steps_per_iter") or []
+    # the round that just ran is cstep; the next one is the production run when it is the last one
+    setup = cstep < len(rounds) - 1
+    edited = apply_edits(config, cstep)
+    intf0 = config["simulation"]["interfaces"]
+    xr = x[p > 0]   # the lambdas some path got to (the grid of P_cross may go on with zeros)
+    lam_max = float(xr[-1]) if len(xr) else -np.inf
+    reached = lam_max >= intf0[-1] - 1e-9
+    moved = "lambda_b" in edited or abs(intf0[-1] - config1["simulation"]["interfaces"][-1]) > 1e-12
+    # lambda_B check; moved further into B ([infinit] auto_lambda_b) when the paths that reach it are not
+    # committed (it lies on the barrier), only before production
+    chk = lambda_b_commitment(x, p, intf0[0], intf0[-1])
+    n_b = count_reached(f"combo_{cstep+1}.txt", intf0[-1])
+    min_paths = int(inf.get("lambda_b_min_paths", 20))
+    if chk.get("verdict") not in (None, "no data"):
+        print(f"* lambda_B check: {chk['verdict']}" + (f" (lambda_90 {chk['lambda_90']:.4g}, lambda_50 "
+              f"{chk['lambda_50']:.4g}, flattening {chk['flattening']:.2f}; {n_b} paths reach lambda_B)"
+              if "lambda_90" in chk else ""))
+    n_moves = len(inf.get("lambda_b_moves") or [])
+    if inf.get("auto_lambda_b") and setup and not moved and chk.get("verdict") == "not committed":
+        new = next_lambda_b(intf0[-1], inf.get("lambda_b_guesses"), inf.get("lamres", 0.001),
+                            inf.get("lambda_b_max"))
+        if n_b is not None and n_b < min_paths:
+            print(f"* lambda_B stays: only {n_b} paths reach it (a move needs {min_paths})")
+        elif n_moves >= int(inf.get("lambda_b_max_moves", 2)):
+            print(f"* lambda_B stays: moved {n_moves} times already (lambda_b_max_moves)")
+        elif new is None:
+            print(f"* lambda_B = {intf0[-1]} is not committed, but it cannot move further (no guess beyond it "
+                  "from the end state's MD, or lambda_b_max): check the order parameter and the end state")
+        else:
+            print(f"* lambda_B moved {intf0[-1]} -> {new}: the paths reaching it were not committed "
+                  f"(lambda_50 {chk['lambda_50']:.4g})")
+            inf.setdefault("lambda_b_moves", []).append([cstep, intf0[-1], new])
+            intf0[-1] = new
+            moved = True
+    # extra setup rounds ([infinit] extra_rounds = most of them): no production run before the
+    # crossing probability reaches lambda_B (or after lambda_B moved, before a round with it)
+    if setup and cstep + 1 == len(rounds) - 1 and (moved or lam_max < intf0[-1] - 1e-9):
+        done = int(inf.get("extra_rounds_done", 0))
+        if done < int(inf.get("extra_rounds", 0)):
+            rounds.insert(cstep + 1, int(rounds[cstep]))
+            inf["steps_per_iter"] = rounds
+            inf["extra_rounds_done"] = done + 1
+            why = "lambda_B moved" if moved else f"P_cross does not reach lambda_B = {intf0[-1]} yet (furthest {lam_max:.4g})"
+            print(f"* extra setup round {done + 1} of at most {inf['extra_rounds']} ({rounds[cstep]} steps) before "
+                  f"the production run: {why}")
+        elif int(inf.get("extra_rounds", 0)):
+            print(f"* P_cross does not reach lambda_B yet, but all {inf['extra_rounds']} extra rounds are used: "
+                  "on to the production run")
+
+    # after lambda_B moved, P_cross is known only up to the old lambda_B (the paths stopped there): no
+    # interface at or above it (no path that crossed it ends in A or the new B)
+    if moved:
+        old_b = config1["simulation"]["interfaces"][-1]
+        keep = x < old_b - inf.get("lamres", 0.001)
+        x, p = x[keep], p[keep]
+
+    # automatic cap ([infinit] auto_cap = true, e.g. from the designer): lambda_90 of this round's P_cross
+    if config["infinit"].get("auto_cap"):
+        intf0 = config["simulation"]["interfaces"]
+        cap = auto_interface_cap(x, p, intf0[0], intf0[-1], config["infinit"].get("lamres", 0.001),
+                                 float(config["infinit"].get("auto_cap_level", 0.9)))
+        tis = config["simulation"].setdefault("tis_set", {})
+        if cap is None:
+            tis.pop("interface_cap", None)
+            print("* interface cap: none yet (no path at lambda_B, or committed only right at it)")
+        else:
+            tis["interface_cap"] = cap
+            print(f"* interface cap: {cap} (from there >= {config['infinit'].get('auto_cap_level', 0.9):.0%} of the paths go on to lambda_B)")
     # don't place interfaces above cap or last interface
     intf_cap = config["simulation"]["tis_set"].get(
             "interface_cap", config["simulation"]["interfaces"][-1]
@@ -328,12 +563,54 @@ def update_toml_interfaces(config):
     intf = intf[:1] + intf_tmp + intf[-1:]
     config["simulation"]["interfaces"] = intf
     config["simulation"]["shooting_moves"] = ["sh", "sh"] + ["wf" for i in range(len(intf)-2)]
+    # converged interfaces ([infinit] converged_tol): the rest of the setup rounds is dropped
+    drop_converged_rounds(config, config1["simulation"]["interfaces"], cstep, reached and not moved
+                          and chk.get("verdict") != "not committed")
+
+
+def interfaces_converged(old, new, tol):
+    """The interfaces of two rounds agree: same number, same lambda_A / lambda_B, every interface moved by less
+    than ``tol`` x its local spacing (the mean of the gaps to its neighbours)."""
+    if tol <= 0 or len(old) != len(new) or len(new) < 3:
+        return False
+    if abs(old[0] - new[0]) > 1e-12 or abs(old[-1] - new[-1]) > 1e-12:
+        return False
+    return all(abs(old[i] - new[i]) < tol * (new[i + 1] - new[i - 1]) / 2 for i in range(1, len(new) - 1))
+
+
+def drop_converged_rounds(config, old, cstep, ok):
+    """Straight on to the production run when the interfaces of this round agree with those it ran with
+    (``ok``: the crossing probability reaches lambda_B and lambda_B stays): the setup rounds still to come
+    are dropped (listed in [infinit] dropped_rounds)."""
+    inf = config["infinit"]
+    rounds = inf.get("steps_per_iter") or []
+    tol = float(inf.get("converged_tol", 0) or 0)
+    # at least one round with interfaces from P_cross (the first round's come from the [0+] path)
+    if not ok or cstep < 1 or cstep + 1 >= len(rounds) - 1:
+        return False
+    new = config["simulation"]["interfaces"]
+    if not interfaces_converged(list(old), list(new), tol):
+        return False
+    dropped = rounds[cstep + 1:-1]
+    inf["steps_per_iter"] = rounds[:cstep + 1] + rounds[-1:]
+    inf.setdefault("dropped_rounds", []).extend(int(r) for r in dropped)
+    print(f"* interfaces converged (each moved < {tol:g} x its spacing): setup rounds {dropped} dropped, "
+          "on to the production run")
+    return True
 
 def update_toml(config):
     config0 = read_toml("infretis.toml")
     config0["simulation"]["interfaces"] = config["simulation"]["interfaces"]
     config0["simulation"]["shooting_moves"] = config["simulation"]["shooting_moves"]
     config0["infinit"] = config["infinit"]
+    global _CAP_EDITED
+    if config["infinit"].get("auto_cap") or _CAP_EDITED:   # the automatic cap of this round, or one set by hand
+        _CAP_EDITED = False
+        cap = config["simulation"].get("tis_set", {}).get("interface_cap")
+        if cap is None:
+            config0["simulation"].get("tis_set", {}).pop("interface_cap", None)
+        else:
+            config0["simulation"].setdefault("tis_set", {})["interface_cap"] = cap
     # the first round may have run with fewer workers than the run has (a short [0+] path): all of them again
     nworkers = config["infinit"].get("workers")
     if nworkers and config0["runner"]["workers"] != nworkers:

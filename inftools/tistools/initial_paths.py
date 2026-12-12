@@ -243,7 +243,9 @@ def infinit(
         c0["infinit"] = iset
         write_toml(c0, "infretis.toml")
     print_logo(step = -1)
-    for iretis_steps in iset["steps_per_iter"][iset["cstep"]:]:
+    # a while loop: update_toml_interfaces may add setup rounds before the production run ([infinit] extra_rounds)
+    while iset["cstep"] < len(iset["steps_per_iter"]):
+        iretis_steps = iset["steps_per_iter"][iset["cstep"]]
         log.log(f"Step {iset['cstep']}: Running infretis")
         success = run_infretis_ext(iretis_steps)
         if not success:
@@ -262,7 +264,8 @@ def infinit(
                 config["simulation"].get("load_dir", "load"),
                 "infretis.toml",
                 restart = "restart.toml",
-                return_pathnr = True)
+                return_pathnr = True,
+                drop_unfilled = True)
         # update infretis.toml to be a restart.toml
         update_actives_toml(out)
         # rename restart file
