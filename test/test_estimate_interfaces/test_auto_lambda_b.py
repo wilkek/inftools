@@ -201,3 +201,21 @@ def test_commitment_with_a_gap_below_lambda_b():
     c = H.lambda_b_commitment(x, p, 2.101, 3.0)
     assert abs(c["lambda_90"] - 2.27727) < 1e-9 and c["verdict"] == "committed"
     assert H.auto_interface_cap(x, p, 2.101, 3.0, 0.001) == 2.277
+
+
+def test_lambda_b_moves_back_when_an_earlier_one_is_committed(monkeypatch, tmp_path):
+    # moved 5.0 -> 6.0 earlier; P_cross is flat from 4.5 on, so 5.0 is committed after all: back to it
+    x, p = _flat()
+    c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 400, 1000], 1,
+                {"auto_lambda_b": True, "lambda_b_guesses": [4.0, 5.5, 6.2], "lambda_b_moves": [[0, 5.0, 6.0]]})
+    assert c["simulation"]["interfaces"][-1] == 5.0
+    assert c["infinit"]["lambda_b_moves"][-1] == [1, 6.0, 5.0]
+    assert all(v < 5.0 for v in c["simulation"]["interfaces"][:-1])
+    # once only (lambda_b_max_moves_down), and never without an earlier move or when still falling at it
+    c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 400, 1000], 1,
+                {"auto_lambda_b": True, "lambda_b_moves": [[0, 5.0, 6.0], [1, 6.0, 5.0], [1, 5.0, 6.0]]})
+    assert c["simulation"]["interfaces"][-1] == 6.0
+    c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 1000], 1, {"auto_lambda_b": True, "lambda_b_guesses": [5.0]})
+    assert c["simulation"]["interfaces"][-1] == 6.0
+    xs, ps = _steep()
+    assert H.lower_lambda_b(xs, ps, 0.2, 6.0, [5.0, 5.5]) is None

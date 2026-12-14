@@ -303,6 +303,19 @@ def next_lambda_b(lam_b, guesses, lamres=0.001, lam_max=None):
     return new if new > lam_b + lamres / 2 else None
 
 
+def lower_lambda_b(x, p, lam_a, lam_b, candidates, lamres=0.001):
+    """The lowest of ``candidates`` below lambda_B that is committed itself (lambda_b_commitment with it as
+    lambda_B on the same P_cross gives "committed"): the paths are committed to B before they reach lambda_B,
+    and stopping them there gives the same rate with shorter paths. None when no candidate is."""
+    import math
+    for c in sorted({round(math.ceil(round(float(c) / lamres, 10)) * lamres, 10) for c in candidates or []}):
+        if not lam_a + lamres / 2 < c < lam_b - lamres / 2:
+            continue
+        if lambda_b_commitment(x, p, lam_a, c).get("verdict") == "committed":
+            return c
+    return None
+
+
 def count_reached(data_file, lam_b):
     """Paths in an infretis_data / combo file whose maximum (third column) reaches lambda_B."""
     n = 0
@@ -441,7 +454,9 @@ def update_toml_interfaces(config):
         print(f"* lambda_B check: {chk['verdict']}" + (f" (lambda_90 {chk['lambda_90']:.4g}, lambda_50 "
               f"{chk['lambda_50']:.4g}, flattening {chk['flattening']:.2f}; {n_b} paths reach lambda_B)"
               if "lambda_90" in chk else ""))
-    n_moves = len(inf.get("lambda_b_moves") or [])
+    moves = inf.get("lambda_b_moves") or []
+    n_moves = sum(1 for m in moves if m[2] > m[1])        # up: further into B
+    n_down = sum(1 for m in moves if m[2] < m[1])         # back towards A
     if inf.get("auto_lambda_b") and setup and not moved and chk.get("verdict") == "not committed":
         new = next_lambda_b(intf0[-1], inf.get("lambda_b_guesses"), inf.get("lamres", 0.001),
                             inf.get("lambda_b_max"))
@@ -455,6 +470,26 @@ def update_toml_interfaces(config):
         else:
             print(f"* lambda_B moved {intf0[-1]} -> {new}: the paths reaching it were not committed "
                   f"(lambda_50 {chk['lambda_50']:.4g})")
+            inf.setdefault("lambda_b_moves", []).append([cstep, intf0[-1], new])
+            intf0[-1] = new
+            moved = True
+    # back towards A: lambda_B was moved further into B earlier, and now a lower lambda_B (one it had before,
+    # or a guess in between) is committed itself: shorter paths, the same rate
+    if inf.get("auto_lambda_b") and setup and not moved and moves and chk.get("verdict") in ("committed", "borderline"):
+        cands = [m[1] for m in moves] + [g for g in inf.get("lambda_b_guesses") or []
+                                         if g >= min(m[1] for m in moves)]
+        new = lower_lambda_b(x, p, intf0[0], intf0[-1], cands, inf.get("lamres", 0.001))
+        n_c = count_reached(f"combo_{cstep+1}.txt", new) if new is not None else None
+        if new is None:
+            pass
+        elif n_c is not None and n_c < min_paths:
+            print(f"* lambda_B stays: {new} would be committed, but only {n_c} paths reach it (a move needs {min_paths})")
+        elif n_down >= int(inf.get("lambda_b_max_moves_down", 1)):
+            print(f"* lambda_B stays: {new} would be committed, but it moved back {n_down} times already "
+                  "(lambda_b_max_moves_down)")
+        else:
+            print(f"* lambda_B moved back {intf0[-1]} -> {new}: the paths are committed before they reach it "
+                  f"(lambda_90 {lambda_b_commitment(x, p, intf0[0], new)['lambda_90']:.4g})")
             inf.setdefault("lambda_b_moves", []).append([cstep, intf0[-1], new])
             intf0[-1] = new
             moved = True
@@ -477,7 +512,7 @@ def update_toml_interfaces(config):
     # interface at or above it (no path that crossed it ends in A or the new B)
     if moved:
         old_b = config1["simulation"]["interfaces"][-1]
-        keep = x < old_b - inf.get("lamres", 0.001)
+        keep = x < min(old_b, intf0[-1]) - inf.get("lamres", 0.001)
         x, p = x[keep], p[keep]
 
     # automatic cap ([infinit] auto_cap = true, e.g. from the designer): lambda_90 of this round's P_cross
