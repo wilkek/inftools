@@ -119,7 +119,11 @@ def test_no_move_without_auto_or_when_committed(monkeypatch, tmp_path):
     c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 1000], 1)
     assert c["simulation"]["interfaces"][-1] == 6.0 and c["infinit"]["steps_per_iter"] == [10, 40, 1000]
     x, p = _flat()
+    # committed: never further into B; it moves back towards A instead (one setup round with it first)
     c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 1000], 1, {"auto_lambda_b": True, "extra_rounds": 3})
+    assert c["simulation"]["interfaces"][-1] < 6.0 and c["infinit"]["steps_per_iter"] == [10, 40, 40, 1000]
+    c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 1000], 1, {"auto_lambda_b": True, "extra_rounds": 3,
+                                                                  "lambda_b_max_moves_down": 0})
     assert c["simulation"]["interfaces"][-1] == 6.0 and c["infinit"]["steps_per_iter"] == [10, 40, 1000]
 
 
@@ -203,19 +207,19 @@ def test_commitment_with_a_gap_below_lambda_b():
     assert H.auto_interface_cap(x, p, 2.101, 3.0, 0.001) == 2.277
 
 
-def test_lambda_b_moves_back_when_an_earlier_one_is_committed(monkeypatch, tmp_path):
-    # moved 5.0 -> 6.0 earlier; P_cross is flat from 4.5 on, so 5.0 is committed after all: back to it
+def test_lambda_b_moves_back_when_the_paths_are_committed_before_it(monkeypatch, tmp_path):
+    # P_cross flat from 4.5 on, lambda_B = 6.0: from ~4.5 on every path goes on to 6.0, so lambda_B moves back there
     x, p = _flat()
-    c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 400, 1000], 1,
-                {"auto_lambda_b": True, "lambda_b_guesses": [4.0, 5.5, 6.2], "lambda_b_moves": [[0, 5.0, 6.0]]})
-    assert c["simulation"]["interfaces"][-1] == 5.0
-    assert c["infinit"]["lambda_b_moves"][-1] == [1, 6.0, 5.0]
-    assert all(v < 5.0 for v in c["simulation"]["interfaces"][:-1])
-    # once only (lambda_b_max_moves_down), and never without an earlier move or when still falling at it
+    c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 400, 1000], 1, {"auto_lambda_b": True})
+    new = c["simulation"]["interfaces"][-1]
+    assert 4.45 <= new <= 4.6 and c["infinit"]["lambda_b_moves"][-1] == [1, 6.0, new]
+    assert all(v < new for v in c["simulation"]["interfaces"][:-1])
+    # once only (lambda_b_max_moves_down)
     c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 400, 1000], 1,
                 {"auto_lambda_b": True, "lambda_b_moves": [[0, 5.0, 6.0], [1, 6.0, 5.0], [1, 5.0, 6.0]]})
     assert c["simulation"]["interfaces"][-1] == 6.0
-    c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 1000], 1, {"auto_lambda_b": True, "lambda_b_guesses": [5.0]})
-    assert c["simulation"]["interfaces"][-1] == 6.0
+    # still falling at lambda_B, or a gain below 10 %: stays
     xs, ps = _steep()
-    assert H.lower_lambda_b(xs, ps, 0.2, 6.0, [5.0, 5.5]) is None
+    assert H.lower_lambda_b(xs, ps, 0.2, 6.0) is None
+    x2 = np.linspace(0.2, 6.1, 300)
+    assert H.lower_lambda_b(x2, np.exp(-2.0 * np.clip(x2 - 0.2, 0, 5.6)), 0.2, 6.0) is None

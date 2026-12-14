@@ -303,17 +303,28 @@ def next_lambda_b(lam_b, guesses, lamres=0.001, lam_max=None):
     return new if new > lam_b + lamres / 2 else None
 
 
-def lower_lambda_b(x, p, lam_a, lam_b, candidates, lamres=0.001):
-    """The lowest of ``candidates`` below lambda_B that is committed itself (lambda_b_commitment with it as
-    lambda_B on the same P_cross gives "committed"): the paths are committed to B before they reach lambda_B,
-    and stopping them there gives the same rate with shorter paths. None when no candidate is."""
+BACK_LEVEL = 0.95   # lambda_B moves back to where >= 95 % of the paths go on to the current lambda_B
+BACK_GAIN = 0.1     # ... when that is at least 10 % of lambda_A -> lambda_B closer to A
+
+
+def lower_lambda_b(x, p, lam_a, lam_b, lamres=0.001, level=BACK_LEVEL, min_gain=BACK_GAIN):
+    """A lambda_B closer to A: the lowest lambda from which at least ``level`` of the paths crossing it go on to
+    the current lambda_B (P_cross(lambda_B) / P_cross(lambda) >= level; P_cross beyond it is known, the paths ran to
+    lambda_B), on the lamres grid. Stopping the paths there changes the rate by less than 1 - level and shortens
+    them. None when it is less than ``min_gain`` of lambda_A -> lambda_B below lambda_B, or not above lambda_A."""
     import math
-    for c in sorted({round(math.ceil(round(float(c) / lamres, 10)) * lamres, 10) for c in candidates or []}):
-        if not lam_a + lamres / 2 < c < lam_b - lamres / 2:
-            continue
-        if lambda_b_commitment(x, p, lam_a, c).get("verdict") == "committed":
-            return c
-    return None
+    import numpy as np
+    x, p = np.asarray(x, float), np.asarray(p, float)
+    keep = p > 0
+    x, p = x[keep], p[keep]
+    if not len(x) or x[-1] < lam_b - 1e-12:
+        return None
+    p_b = float(p[int(np.searchsorted(x, lam_b - 1e-12))])
+    ok = p <= p_b / level * (1 + 1e-12)
+    c = round(math.ceil(round(_step_start(x, ok) / lamres, 10)) * lamres, 10)
+    if not lam_a + lamres / 2 < c <= lam_b - min_gain * (lam_b - lam_a):
+        return None
+    return c
 
 
 def count_reached(data_file, lam_b):
@@ -473,23 +484,23 @@ def update_toml_interfaces(config):
             inf.setdefault("lambda_b_moves", []).append([cstep, intf0[-1], new])
             intf0[-1] = new
             moved = True
-    # back towards A: lambda_B was moved further into B earlier, and now a lower lambda_B (one it had before,
-    # or a guess in between) is committed itself: shorter paths, the same rate
-    if inf.get("auto_lambda_b") and setup and not moved and moves and chk.get("verdict") in ("committed", "borderline"):
-        cands = [m[1] for m in moves] + [g for g in inf.get("lambda_b_guesses") or []
-                                         if g >= min(m[1] for m in moves)]
-        new = lower_lambda_b(x, p, intf0[0], intf0[-1], cands, inf.get("lamres", 0.001))
-        n_c = count_reached(f"combo_{cstep+1}.txt", new) if new is not None else None
+    # back towards A: the paths are committed well before lambda_B (from some lambda on >= 95 % of them go on to
+    # it): lambda_B there gives shorter paths and a rate within 5 %
+    if inf.get("auto_lambda_b") and setup and not moved and chk.get("verdict") in ("committed", "borderline"):
+        level = float(inf.get("lambda_b_back_level", BACK_LEVEL))
+        new = lower_lambda_b(x, p, intf0[0], intf0[-1], inf.get("lamres", 0.001), level,
+                             float(inf.get("lambda_b_back_gain", BACK_GAIN)))
         if new is None:
             pass
-        elif n_c is not None and n_c < min_paths:
-            print(f"* lambda_B stays: {new} would be committed, but only {n_c} paths reach it (a move needs {min_paths})")
+        elif n_b is not None and n_b < min_paths:
+            print(f"* lambda_B stays: from {new} on the paths are committed, but only {n_b} paths reach lambda_B "
+                  f"(a move needs {min_paths})")
         elif n_down >= int(inf.get("lambda_b_max_moves_down", 1)):
-            print(f"* lambda_B stays: {new} would be committed, but it moved back {n_down} times already "
-                  "(lambda_b_max_moves_down)")
+            print(f"* lambda_B stays: from {new} on the paths are committed, but it moved back {n_down} times "
+                  "already (lambda_b_max_moves_down)")
         else:
-            print(f"* lambda_B moved back {intf0[-1]} -> {new}: the paths are committed before they reach it "
-                  f"(lambda_90 {lambda_b_commitment(x, p, intf0[0], new)['lambda_90']:.4g})")
+            print(f"* lambda_B moved back {intf0[-1]} -> {new}: from there >= {level:.0%} of the paths go on to "
+                  f"lambda_B = {intf0[-1]} (shorter paths, the rate within {1 - level:.0%})")
             inf.setdefault("lambda_b_moves", []).append([cstep, intf0[-1], new])
             intf0[-1] = new
             moved = True
