@@ -204,6 +204,14 @@ def first_round_interfaces(lam_a, max_op, nworkers, lamres):
     return inner, len(inner) + 1
 
 
+def _step_start(x, ok):
+    """P_cross is a step function with a point at every path maximum and flat in between: the lambda from
+    which the first point with ``ok`` holds is the point before it (x[0] when the first point is ok)."""
+    import numpy as np
+    i = int(np.argmax(ok))
+    return float(x[i - 1] if i > 0 else x[0])
+
+
 def auto_interface_cap(x, p, lam_a, lam_b, lamres=0.001, level=0.9):
     """The interface cap from a crossing probability: lambda_90, the lowest lambda from which at least
     ``level`` of the paths crossing it go on to lambda_B, P_cross(lambda_B) / P_cross(lambda) >= level.
@@ -222,7 +230,7 @@ def auto_interface_cap(x, p, lam_a, lam_b, lamres=0.001, level=0.9):
     ok = p <= p_b / level * (1 + 1e-12)
     if not ok.any():
         return None
-    cap = round(float(np.floor(round(float(x[int(np.argmax(ok))]) / lamres, 10)) * lamres), 10)
+    cap = round(float(np.floor(round(_step_start(x, ok) / lamres, 10)) * lamres), 10)
     if not lam_a < cap < lam_b - lamres:
         return None
     return cap
@@ -259,8 +267,11 @@ def lambda_b_commitment(x, p, lam_a, lam_b, level=COMMIT_LEVEL):
     out["p_b"] = p_b
 
     def lam_at(f):
+        # the lowest lambda with P(lambda_B | lambda) >= f: P_cross is flat between two path maxima, so the
+        # step down to P <= p_b / f begins right after the maximum before it, not at the point where it lands
+        # (with few paths and a gap in the maxima below lambda_B, that point is lambda_B itself)
         ok = p <= p_b / f * (1 + 1e-12)
-        return min(float(x[int(np.argmax(ok))]), lam_b) if ok.any() else lam_b
+        return min(_step_start(x, ok), lam_b) if ok.any() else lam_b
 
     l90, l50 = lam_at(level), lam_at(0.5)
     margin = (lam_b - l90) / span

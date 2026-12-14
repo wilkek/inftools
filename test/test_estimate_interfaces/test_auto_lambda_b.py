@@ -189,3 +189,15 @@ def test_extra_round_when_pcross_grid_has_zeros_beyond(monkeypatch, tmp_path):
     p = np.where(x < 4.5, p, 0.0)   # the grid goes on to 6.1, the paths only to 4.5
     c, _ = _run(monkeypatch, tmp_path, x, p, [10, 40, 1000], 1, {"extra_rounds": 2})
     assert c["infinit"]["steps_per_iter"] == [10, 40, 40, 1000]
+
+
+def test_commitment_with_a_gap_below_lambda_b():
+    # few paths (CsPbBr3 Br_i at 500 K, setup round 2): no path maximum between 2.277 and lambda_B = 3.0,
+    # every path past 2.277 went on to lambda_B. That is committed, not "lambda_90 = lambda_B".
+    x = np.array([2.101, 2.19459, 2.20862, 2.23799, 2.24096, 2.24604, 2.2511, 2.2534, 2.25475, 2.27727,
+                  3.00293, 3.01046, 3.06411])
+    p = np.array([1.0, 0.65886, 0.59866, 0.57860, 0.53846, 0.51839, 0.37793, 0.35786, 0.29766, 0.27759,
+                  0.23746, 0.17888, 0.01])
+    c = H.lambda_b_commitment(x, p, 2.101, 3.0)
+    assert abs(c["lambda_90"] - 2.27727) < 1e-9 and c["verdict"] == "committed"
+    assert H.auto_interface_cap(x, p, 2.101, 3.0, 0.001) == 2.277
