@@ -93,3 +93,16 @@ def test_infinit_2(tmp_path: PosixPath) -> None:
     P_all = np.loadtxt(f"wham_all/Pcross.txt")
     P_sep = np.loadtxt(f"wham_sep/Pcross.txt")
     assert np.allclose(P_all,P_sep)
+
+
+def test_keep_order(tmp_path: PosixPath) -> None:
+    """-keep-order writes the simulations one after the other (time order of infinit rounds) instead of
+    interleaved; the same paths either way."""
+    os.chdir(tmp_path)
+    combine_data(tomls=TOMLS, datas=DATAS, skip=[100, 50, 0], out="mixed")
+    combine_data(tomls=TOMLS, datas=DATAS, skip=[100, 50, 0], out="ordered", keep_order=True)
+    mixed = [p["pn"] for p in data_reader("mixed.txt")]
+    ordered = [p["pn"] for p in data_reader("ordered.txt")]
+    assert sorted(mixed) == sorted(ordered) and mixed != ordered
+    own = [[p["pn"] for p in data_reader(d)][s:] for d, s in zip(DATAS, (100, 50, 0))]
+    assert ordered == own[0] + own[1] + own[2]

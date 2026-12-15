@@ -4,7 +4,8 @@ import typer
 def combine_data(tomls: Annotated[list[str], typer.Option("-tomls", help="tomls for all simulations")],
                  datas: Annotated[list[str], typer.Option("-datas", help="data files for all simulations")],
                  skip: Annotated[list[int], typer.Option("-skip", help="skip initial lines for simulations.")] = [100],
-                 out: Annotated[str, typer.Option("-out", help="name for output .txt/toml file.")] = "combo"
+                 out: Annotated[str, typer.Option("-out", help="name for output .txt/toml file.")] = "combo",
+                 keep_order: Annotated[bool, typer.Option("-keep-order", help="write the simulations one after the other, in the given order (time order of infinit rounds), instead of interleaved")] = False,
 ):
     """Combine different infretis simulations.
 
@@ -19,6 +20,11 @@ def combine_data(tomls: Annotated[list[str], typer.Option("-tomls", help="tomls 
 
     -skip can be either one value, or specific skip value
     must be specified for each simulation data.
+
+    -keep-order writes the paths in the given order (the first
+    simulation's, then the second's, ...) instead of interleaving
+    them: running averages and block errors then follow the time
+    order of the paths (needed to see and skip an equilibration).
     """
 
     import numpy as np
@@ -104,9 +110,13 @@ def combine_data(tomls: Annotated[list[str], typer.Option("-tomls", help="tomls 
     # Zip data from individual simulations together for
     # more accurate block error estimates
     with open(f"{out}.txt", "w") as write:
+        if keep_order:
+            for data in datalines:
+                write.writelines(data)
+            datalines = [[]]
         data_lens = [len(i) for i in datalines]
         data_tot = sum(data_lens)
-        modulos = [np.round(data_tot/i) for i in data_lens]
+        modulos = [np.round(data_tot/i) if i else 1 for i in data_lens]
         idx = 0
         while sum([len(i) for i in datalines]) > 0:
             towrite = []
